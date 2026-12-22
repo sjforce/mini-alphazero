@@ -193,6 +193,7 @@ def test_end_to_end_pure_and_warmstart_smoke(tmp_path: Path) -> None:
         "--iters", "3",
         "--games-per-iter", "4",
         "--num-parallel", "4",
+        "--workers", "2",
         "--sims", "8",
         "--eval-every", "1",
         "--eval-games", "4",

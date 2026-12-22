@@ -189,6 +189,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--iters", type=int, default=40)
     p.add_argument("--games-per-iter", type=int, default=128)
     p.add_argument("--num-parallel", type=int, default=32)
+    p.add_argument("--workers", type=int, default=1, help="Number of parallel CPU MCTS worker processes feeding the central GPU server (e.g. 4-8 on desktop)")
     p.add_argument("--sims", type=int, default=64)
     p.add_argument("--c-puct", type=float, default=1.5)
     p.add_argument("--temp-plies", type=int, default=8)
@@ -450,6 +451,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             config=mcts_cfg,
             use_amp=use_amp,
             seed=args.seed + it * 997,
+            num_workers=args.workers,
         )
         replay_buffer.extend(new_samples)
 

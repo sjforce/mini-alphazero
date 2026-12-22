@@ -336,19 +336,16 @@ class ChessEnv:
         c._legal_moves_cache = None
         return c
 
-    def _position_key(self) -> bytes:
-        # Offset piece codes by +8 into 0..16 so they fit in unsigned bytes
-        raw = bytearray(self.size + 6)
-        b = self.board
-        for i in range(self.size):
-            raw[i] = b[i] + 8
-        raw[self.size] = 1 if self.turn == 1 else 0
-        raw[self.size + 1] = (self.w_ks_rook_col + 1) & 0xFF
-        raw[self.size + 2] = (self.w_qs_rook_col + 1) & 0xFF
-        raw[self.size + 3] = (self.b_ks_rook_col + 1) & 0xFF
-        raw[self.size + 4] = (self.b_qs_rook_col + 1) & 0xFF
-        raw[self.size + 5] = (self.ep_sq + 1) & 0xFF
-        return bytes(raw)
+    def _position_key(self) -> tuple:
+        return (
+            tuple(self.board),
+            self.turn,
+            self.w_ks_rook_col,
+            self.w_qs_rook_col,
+            self.b_ks_rook_col,
+            self.b_qs_rook_col,
+            self.ep_sq,
+        )
 
     # ------------------------------------------------------------------
     # Attack & Check Detection

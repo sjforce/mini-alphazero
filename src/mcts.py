@@ -211,17 +211,15 @@ class SelfPlayStats:
         return self.total_plies / max(1, self.games)
 
 
-def run_self_play_games(
+def _run_self_play_core(
     preset_name: str,
-    net: AlphaZeroNet,
-    device: torch.device,
+    predict_fn,
     num_games: int,
     num_parallel: int,
     config: MCTSConfig,
-    use_amp: bool = False,
     seed: Optional[int] = None,
 ) -> Tuple[List[TrainingSample], SelfPlayStats]:
-    """Generate `num_games` self-play games in batched lockstep."""
+    """Core batched lockstep self-play loop using any `predict_fn(states) -> (logits, vals)`."""
     rng = np.random.default_rng(seed)
     samples: List[TrainingSample] = []
     white_wins = 0
@@ -250,7 +248,7 @@ def run_self_play_games(
 
         # 1. Batch-expand all roots
         root_states = np.stack([g.env.encode_canonical() for g in active], axis=0)
-        root_logits, root_vals = net.predict_batch(root_states, device=device, use_amp=use_amp)
+        root_logits, root_vals = predict_fn(root_states)
         for i, g in enumerate(active):
             legal = g.env.legal_canonical_actions()
             _expand_node(
@@ -293,7 +291,7 @@ def run_self_play_games(
 
             if eval_states:
                 batch_arr = np.stack(eval_states, axis=0)
-                logits_b, vals_b = net.predict_batch(batch_arr, device=device, use_amp=use_amp)
+                logits_b, vals_b = predict_fn(batch_arr)
                 for j, path in enumerate(eval_paths):
                     leaf_node = path[-1]
                     sim_legal = eval_envs[j].legal_canonical_actions()
@@ -348,3 +346,154 @@ def run_self_play_games(
         total_plies=total_plies,
     )
     return samples, stats
+
+
+def _self_play_worker_entry(
+    worker_id: int,
+    preset_name: str,
+    num_games: int,
+    num_parallel: int,
+    config: MCTSConfig,
+    seed: int,
+    req_queue,
+    resp_queue,
+) -> None:
+    """Pure-CPU worker process: runs MCTS tree search and delegates NN evals to main GPU server."""
+    def _remote_predict(states_np: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        req_queue.put(("EVAL", worker_id, states_np))
+        return resp_queue.get()
+
+    samples, stats = _run_self_play_core(
+        preset_name=preset_name,
+        predict_fn=_remote_predict,
+        num_games=num_games,
+        num_parallel=num_parallel,
+        config=config,
+        seed=seed,
+    )
+    req_queue.put(("DONE", worker_id, samples, stats))
+
+
+def run_self_play_multiprocess(
+    preset_name: str,
+    net: AlphaZeroNet,
+    device: torch.device,
+    num_games: int,
+    num_parallel: int,
+    config: MCTSConfig,
+    num_workers: int,
+    use_amp: bool = False,
+    seed: Optional[int] = None,
+) -> Tuple[List[TrainingSample], SelfPlayStats]:
+    """Parallelize CPU-bound MCTS across `num_workers` processes feeding one central GPU server."""
+    import multiprocessing as mp
+    import queue
+
+    num_workers = max(1, min(num_workers, num_games))
+    ctx = mp.get_context("spawn")
+    req_queue = ctx.Queue()
+    resp_queues = [ctx.Queue() for _ in range(num_workers)]
+
+    # Split num_games and num_parallel evenly across workers
+    base_games, rem = divmod(num_games, num_workers)
+    per_worker_par = max(1, (num_parallel + num_workers - 1) // num_workers)
+    base_seed = seed if seed is not None else 0
+
+    procs = []
+    for wid in range(num_workers):
+        wg = base_games + (1 if wid < rem else 0)
+        p = ctx.Process(
+            target=_self_play_worker_entry,
+            args=(wid, preset_name, wg, min(per_worker_par, wg), config, base_seed + wid * 10007, req_queue, resp_queues[wid]),
+        )
+        p.start()
+        procs.append(p)
+
+    all_samples: List[TrainingSample] = []
+    total_games = 0
+    white_wins = 0
+    black_wins = 0
+    draws = 0
+    total_plies = 0
+    finished = 0
+
+    try:
+        while finished < num_workers:
+            msg = req_queue.get()
+            eval_batch: List[Tuple[int, np.ndarray]] = []
+
+            # Handle first message and coalesce any additional queued messages into one GPU batch
+            msgs = [msg]
+            while True:
+                try:
+                    msgs.append(req_queue.get_nowait())
+                except queue.Empty:
+                    break
+
+            for m in msgs:
+                if m[0] == "EVAL":
+                    eval_batch.append((m[1], m[2]))
+                elif m[0] == "DONE":
+                    _, _, w_samples, w_stats = m
+                    all_samples.extend(w_samples)
+                    total_games += w_stats.games
+                    white_wins += w_stats.white_wins
+                    black_wins += w_stats.black_wins
+                    draws += w_stats.draws
+                    total_plies += w_stats.total_plies
+                    finished += 1
+
+            if eval_batch:
+                stacked = np.concatenate([arr for _, arr in eval_batch], axis=0)
+                logits_all, vals_all = net.predict_batch(stacked, device=device, use_amp=use_amp)
+                offset = 0
+                for wid, arr in eval_batch:
+                    n = arr.shape[0]
+                    resp_queues[wid].put((logits_all[offset : offset + n], vals_all[offset : offset + n]))
+                    offset += n
+    finally:
+        for p in procs:
+            p.join()
+
+    return all_samples, SelfPlayStats(
+        games=total_games,
+        white_wins=white_wins,
+        black_wins=black_wins,
+        draws=draws,
+        total_plies=total_plies,
+    )
+
+
+def run_self_play_games(
+    preset_name: str,
+    net: AlphaZeroNet,
+    device: torch.device,
+    num_games: int,
+    num_parallel: int,
+    config: MCTSConfig,
+    use_amp: bool = False,
+    seed: Optional[int] = None,
+    num_workers: int = 1,
+) -> Tuple[List[TrainingSample], SelfPlayStats]:
+    """Generate `num_games` self-play games (single-process or multi-worker GPU server)."""
+    if num_workers > 1 and num_games >= 2:
+        return run_self_play_multiprocess(
+            preset_name=preset_name,
+            net=net,
+            device=device,
+            num_games=num_games,
+            num_parallel=num_parallel,
+            config=config,
+            num_workers=num_workers,
+            use_amp=use_amp,
+            seed=seed,
+        )
+
+    return _run_self_play_core(
+        preset_name=preset_name,
+        predict_fn=lambda arr: net.predict_batch(arr, device=device, use_amp=use_amp),
+        num_games=num_games,
+        num_parallel=num_parallel,
+        config=config,
+        seed=seed,
+    )
