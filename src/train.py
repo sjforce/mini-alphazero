@@ -300,6 +300,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         net.load_state_dict(state["model_state_dict"])
         optimizer = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=args.weight_decay)
         optimizer.load_state_dict(state["optimizer_state_dict"])
+        # Re-apply CLI --lr / --weight-decay so resumed runs can anneal the learning rate
+        for pg in optimizer.param_groups:
+            pg["lr"] = args.lr
+            pg["weight_decay"] = args.weight_decay
         # Ensure optimizer state tensors live on target device (MPS <-> CUDA <-> CPU)
         for opt_s in optimizer.state.values():
             for k, v in opt_s.items():
