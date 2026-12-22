@@ -473,6 +473,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         win_rates: Dict[str, float] = {}
 
         if it % args.eval_every == 0 or it == args.iters:
+            print(
+                f"  -> Iter {it:02d}: self-play + train done in {time.time() - t_it:.1f}s, running Arena eval...",
+                flush=True,
+            )
             prev_net, prev_extra = AlphaZeroNet.load_checkpoint(prev_ckpt_path, device=device)
             prev_tag = f"AZ-iter{prev_extra.get('iter', 0):03d}"
             prev_agent = AlphaZeroAgent(

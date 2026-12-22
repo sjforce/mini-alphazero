@@ -8,14 +8,20 @@ CUDA/MPS IPC issues while running 10-20× faster than batch_size=1 Python MCTS.
 from __future__ import annotations
 
 import math
+import os
+import pickle
+import tempfile
+import traceback
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 
 from .env import ChessEnv
-from .net import AlphaZeroNet
+
+if TYPE_CHECKING:
+    import torch
+    from .net import AlphaZeroNet
 
 
 @dataclass
@@ -357,21 +363,28 @@ def _self_play_worker_entry(
     seed: int,
     req_queue,
     resp_queue,
+    out_path: str,
 ) -> None:
-    """Pure-CPU worker process: runs MCTS tree search and delegates NN evals to main GPU server."""
-    def _remote_predict(states_np: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        req_queue.put(("EVAL", worker_id, states_np))
-        return resp_queue.get()
+    """Pure-CPU worker process (zero torch/CUDA imports): runs MCTS and delegates NN evals to main GPU server."""
+    try:
+        def _remote_predict(states_np: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+            req_queue.put(("EVAL", worker_id, states_np))
+            return resp_queue.get()
 
-    samples, stats = _run_self_play_core(
-        preset_name=preset_name,
-        predict_fn=_remote_predict,
-        num_games=num_games,
-        num_parallel=num_parallel,
-        config=config,
-        seed=seed,
-    )
-    req_queue.put(("DONE", worker_id, samples, stats))
+        samples, stats = _run_self_play_core(
+            preset_name=preset_name,
+            predict_fn=_remote_predict,
+            num_games=num_games,
+            num_parallel=num_parallel,
+            config=config,
+            seed=seed,
+        )
+        # Write large sample list to temp file instead of pushing MBs through Windows named-pipe Queue
+        with open(out_path, "wb") as f:
+            pickle.dump((samples, stats), f, protocol=pickle.HIGHEST_PROTOCOL)
+        req_queue.put(("DONE", worker_id, out_path))
+    except Exception:
+        req_queue.put(("ERROR", worker_id, traceback.format_exc()))
 
 
 def run_self_play_multiprocess(
@@ -385,7 +398,7 @@ def run_self_play_multiprocess(
     use_amp: bool = False,
     seed: Optional[int] = None,
 ) -> Tuple[List[TrainingSample], SelfPlayStats]:
-    """Parallelize CPU-bound MCTS across `num_workers` processes feeding one central GPU server."""
+    """Parallelize CPU-bound MCTS across `num_workers` torch-free processes feeding one central GPU server."""
     import multiprocessing as mp
     import queue
 
@@ -399,12 +412,25 @@ def run_self_play_multiprocess(
     per_worker_par = max(1, (num_parallel + num_workers - 1) // num_workers)
     base_seed = seed if seed is not None else 0
 
+    tmp_dir = tempfile.mkdtemp(prefix="mini_az_sp_")
+    out_paths = [os.path.join(tmp_dir, f"worker_{wid}.pkl") for wid in range(num_workers)]
+
     procs = []
     for wid in range(num_workers):
         wg = base_games + (1 if wid < rem else 0)
         p = ctx.Process(
             target=_self_play_worker_entry,
-            args=(wid, preset_name, wg, min(per_worker_par, wg), config, base_seed + wid * 10007, req_queue, resp_queues[wid]),
+            args=(
+                wid,
+                preset_name,
+                wg,
+                min(per_worker_par, wg),
+                config,
+                base_seed + wid * 10007,
+                req_queue,
+                resp_queues[wid],
+                out_paths[wid],
+            ),
         )
         p.start()
         procs.append(p)
@@ -415,14 +441,20 @@ def run_self_play_multiprocess(
     black_wins = 0
     draws = 0
     total_plies = 0
-    finished = 0
+    finished_ids = set()
 
     try:
-        while finished < num_workers:
-            msg = req_queue.get()
-            eval_batch: List[Tuple[int, np.ndarray]] = []
+        while len(finished_ids) < num_workers:
+            try:
+                msg = req_queue.get(timeout=2.0)
+            except queue.Empty:
+                # Check if any active worker died unexpectedly (e.g. OOM) so we never hang silently
+                for wid, p in enumerate(procs):
+                    if wid not in finished_ids and not p.is_alive():
+                        raise RuntimeError(f"Self-play worker {wid} exited unexpectedly with code {p.exitcode}")
+                continue
 
-            # Handle first message and coalesce any additional queued messages into one GPU batch
+            eval_batch: List[Tuple[int, np.ndarray]] = []
             msgs = [msg]
             while True:
                 try:
@@ -434,14 +466,19 @@ def run_self_play_multiprocess(
                 if m[0] == "EVAL":
                     eval_batch.append((m[1], m[2]))
                 elif m[0] == "DONE":
-                    _, _, w_samples, w_stats = m
+                    _, wid, path = m
+                    with open(path, "rb") as f:
+                        w_samples, w_stats = pickle.load(f)
                     all_samples.extend(w_samples)
                     total_games += w_stats.games
                     white_wins += w_stats.white_wins
                     black_wins += w_stats.black_wins
                     draws += w_stats.draws
                     total_plies += w_stats.total_plies
-                    finished += 1
+                    finished_ids.add(wid)
+                elif m[0] == "ERROR":
+                    _, wid, tb = m
+                    raise RuntimeError(f"Self-play worker {wid} failed:\n{tb}")
 
             if eval_batch:
                 stacked = np.concatenate([arr for _, arr in eval_batch], axis=0)
@@ -449,11 +486,27 @@ def run_self_play_multiprocess(
                 offset = 0
                 for wid, arr in eval_batch:
                     n = arr.shape[0]
-                    resp_queues[wid].put((logits_all[offset : offset + n], vals_all[offset : offset + n]))
+                    # Copy slice so pickling sends only this worker's subarray
+                    resp_queues[wid].put((
+                        np.ascontiguousarray(logits_all[offset : offset + n]),
+                        np.ascontiguousarray(vals_all[offset : offset + n]),
+                    ))
                     offset += n
     finally:
         for p in procs:
-            p.join()
+            if p.is_alive():
+                p.terminate()
+            p.join(timeout=5)
+        for path in out_paths:
+            if os.path.exists(path):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        try:
+            os.rmdir(tmp_dir)
+        except OSError:
+            pass
 
     return all_samples, SelfPlayStats(
         games=total_games,
