@@ -59,8 +59,9 @@ def train_network(
     epochs: int = 3,
     use_amp: bool = False,
     rng: Optional[random.Random] = None,
+    max_steps: int = 0,
 ) -> Tuple[float, float]:
-    """Run `epochs` of minibatch SGD on the AlphaZero policy + value loss."""
+    """Run up to `epochs` (or `max_steps` minibatches if >0) of SGD on AlphaZero loss."""
     if not samples:
         return 0.0, 0.0
 
@@ -114,6 +115,8 @@ def train_network(
             total_p_loss += float(p_loss.item())
             total_v_loss += float(v_loss.item())
             steps += 1
+            if max_steps > 0 and steps >= max_steps:
+                return total_p_loss / steps, total_v_loss / steps
 
     return total_p_loss / max(1, steps), total_v_loss / max(1, steps)
 
@@ -199,6 +202,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--buffer-size", type=int, default=50_000)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--epochs", type=int, default=3)
+    p.add_argument("--max-train-steps", type=int, default=300, help="Cap gradient steps per RL iteration (0 = uncapped full epochs; keeps iter time constant as buffer grows)")
     p.add_argument("--lr", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=1e-4)
 
@@ -406,7 +410,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     teacher_depth=args.warmstart_depth,
                     seed=args.seed + 7,
                 )
-            replay_buffer.extend(ws_samples)
+            # Do not keep teacher samples in the RL replay buffer so RL doesn't overfit them
             ws_p_loss, ws_v_loss = train_network(
                 net,
                 optimizer,
@@ -418,6 +422,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 epochs=args.warmstart_epochs,
                 use_amp=use_amp,
                 rng=py_rng,
+                max_steps=0,
             )
             print(
                 f"Warm-start done in {time.time() - t_ws:.1f}s | {ws_stats} | "
@@ -487,7 +492,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
         replay_buffer.extend(new_samples)
 
-        # Train on replay buffer
+        # Train on replay buffer (capped at --max-train-steps for constant iter time)
         p_loss, v_loss = train_network(
             net,
             optimizer,
@@ -499,6 +504,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             epochs=args.epochs,
             use_amp=use_amp,
             rng=py_rng,
+            max_steps=args.max_train_steps,
         )
 
         elo_val: Optional[float] = None
