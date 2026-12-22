@@ -1634,6 +1634,277 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// FastMultiArenaSession: Batch ALL Arena opponents in ONE lockstep GPU session
+// with MCTS tree reuse (~4-6x faster Arena evaluation on GPU).
+// ---------------------------------------------------------------------------
+class FastMultiArenaSession {
+public:
+    // opponents: vector of (opp_type, ab_depth, ab_noise_cp)
+    FastMultiArenaSession(
+        std::string preset_name,
+        int num_games_per_opp,
+        int opening_plies,
+        int num_sims,
+        float c_puct,
+        std::vector<std::tuple<std::string, int, int>> opponents,
+        uint64_t seed
+    )
+        : num_sims_(num_sims),
+          c_puct_(c_puct),
+          opponents_(std::move(opponents)),
+          rng_(seed) {
+        const PresetSpec& spec = get_preset(preset_name);
+        rows_ = spec.rows;
+        cols_ = spec.cols;
+        size_ = rows_ * cols_;
+
+        const size_t n_opp = opponents_.size();
+        wins_a_.assign(n_opp, 0);
+        draws_.assign(n_opp, 0);
+        wins_b_.assign(n_opp, 0);
+
+        int pairs = std::max(1, num_games_per_opp / 2);
+        games_.reserve(n_opp * pairs * 2);
+
+        for (size_t oi = 0; oi < n_opp; ++oi) {
+            for (int p = 0; p < pairs; ++p) {
+                FastEnv opening = FastEnv::from_preset(preset_name);
+                for (int k = 0; k < opening_plies; ++k) {
+                    if (opening.terminal_status() != 2) break;
+                    auto acts = opening.legal_canonical_actions();
+                    std::uniform_int_distribution<size_t> d(0, acts.size() - 1);
+                    opening.step_canonical(acts[d(rng_)]);
+                }
+                bool is_az_b = (std::get<0>(opponents_[oi]) == "az_b");
+
+                ArenaGame g1;
+                g1.opp_idx = oi;
+                g1.is_az_b = is_az_b;
+                g1.env = opening;
+                g1.a_color = 1;
+                g1.root_a = std::make_unique<MCTSNode>();
+                if (is_az_b) g1.root_b = std::make_unique<MCTSNode>();
+                games_.push_back(std::move(g1));
+
+                ArenaGame g2;
+                g2.opp_idx = oi;
+                g2.is_az_b = is_az_b;
+                g2.env = std::move(opening);
+                g2.a_color = -1;
+                g2.root_a = std::make_unique<MCTSNode>();
+                if (is_az_b) g2.root_b = std::make_unique<MCTSNode>();
+                games_.push_back(std::move(g2));
+            }
+        }
+    }
+
+    py::tuple next_batches() {
+        pending_a_.clear();
+        pending_b_.clear();
+
+        while (true) {
+            bool any_alive = false;
+            for (size_t gi = 0; gi < games_.size(); ++gi) {
+                ArenaGame& g = games_[gi];
+                if (g.done) continue;
+
+                // Advance any classical opponent moves immediately in C++ (with tree reuse on root_a)
+                while (!g.done) {
+                    int st = g.env.terminal_status();
+                    if (st != 2) {
+                        record_finish(g, st);
+                        break;
+                    }
+                    bool is_a_turn = (g.env.turn == g.a_color);
+                    if (is_a_turn || g.is_az_b) break;
+                    int opp_act = select_classical_opponent(g.env, g.opp_idx);
+                    g.env.step_canonical(opp_act);
+                    g.root_a = reuse_subtree(g.root_a.get(), opp_act);
+                    g.sims_done = 0;
+                }
+                if (g.done) continue;
+                any_alive = true;
+
+                bool is_a_turn = (g.env.turn == g.a_color);
+                MCTSNode* cur_root = is_a_turn ? g.root_a.get() : g.root_b.get();
+                auto& pend = is_a_turn ? pending_a_ : pending_b_;
+
+                if (!cur_root->is_expanded) {
+                    PendingEval pe;
+                    pe.game_idx = gi;
+                    pe.is_root = true;
+                    pe.leaf_env = g.env;
+                    pe.path = {cur_root};
+                    pend.push_back(std::move(pe));
+                    continue;
+                }
+
+                while (g.sims_done < num_sims_) {
+                    FastEnv sim_env = g.env;
+                    MCTSNode* node = cur_root;
+                    std::vector<MCTSNode*> path;
+                    path.reserve(32);
+                    path.push_back(node);
+
+                    while (node->is_expanded && !node->children.empty()) {
+                        auto [act, child] = select_child(node, c_puct_);
+                        sim_env.step_canonical(act);
+                        node = child;
+                        path.push_back(node);
+                    }
+                    ++g.sims_done;
+                    int st = sim_env.terminal_status();
+                    if (st != 2) {
+                        backpropagate(path, double(st));
+                    } else {
+                        PendingEval pe;
+                        pe.game_idx = gi;
+                        pe.is_root = false;
+                        pe.leaf_env = std::move(sim_env);
+                        pe.path = std::move(path);
+                        pend.push_back(std::move(pe));
+                        break;
+                    }
+                }
+            }
+
+            if (!pending_a_.empty() || !pending_b_.empty() || !any_alive) break;
+            step_finished_moves();
+        }
+
+        return py::make_tuple(encode_pending(pending_a_), encode_pending(pending_b_));
+    }
+
+    void apply_batches(
+        py::array_t<float, py::array::c_style | py::array::forcecast> logits_a,
+        py::array_t<float, py::array::c_style | py::array::forcecast> vals_a,
+        py::array_t<float, py::array::c_style | py::array::forcecast> logits_b,
+        py::array_t<float, py::array::c_style | py::array::forcecast> vals_b
+    ) {
+        apply_one(pending_a_, logits_a.data(), vals_a.data());
+        apply_one(pending_b_, logits_b.data(), vals_b.data());
+        pending_a_.clear();
+        pending_b_.clear();
+        step_finished_moves();
+    }
+
+    py::list get_scores() const {
+        py::list out;
+        for (size_t i = 0; i < opponents_.size(); ++i) {
+            out.append(py::make_tuple(wins_a_[i], draws_[i], wins_b_[i]));
+        }
+        return out;
+    }
+
+private:
+    struct ArenaGame {
+        size_t opp_idx = 0;
+        bool is_az_b = false;
+        FastEnv env;
+        int a_color = 1;
+        std::unique_ptr<MCTSNode> root_a;
+        std::unique_ptr<MCTSNode> root_b;
+        int sims_done = 0;
+        bool done = false;
+    };
+
+    struct PendingEval {
+        size_t game_idx = 0;
+        bool is_root = false;
+        FastEnv leaf_env;
+        std::vector<MCTSNode*> path;
+    };
+
+    int select_classical_opponent(FastEnv& env, size_t opp_idx) {
+        const auto& spec = opponents_[opp_idx];
+        const std::string& t = std::get<0>(spec);
+        if (t == "random") {
+            auto acts = env.legal_canonical_actions();
+            std::uniform_int_distribution<size_t> d(0, acts.size() - 1);
+            return acts[d(rng_)];
+        }
+        if (t == "greedy") return greedy_select_canonical(env, rng_);
+        return ab_select_canonical(env, std::get<1>(spec), std::get<2>(spec), rng_);
+    }
+
+    void record_finish(ArenaGame& g, int st_for_turn) {
+        g.done = true;
+        int white_out = (g.env.turn == 1) ? st_for_turn : -st_for_turn;
+        int a_out = white_out * g.a_color;
+        if (a_out > 0) ++wins_a_[g.opp_idx];
+        else if (a_out < 0) ++wins_b_[g.opp_idx];
+        else ++draws_[g.opp_idx];
+    }
+
+    py::array_t<float> encode_pending(const std::vector<PendingEval>& pend) const {
+        const size_t B = pend.size();
+        py::array_t<float> out({static_cast<py::ssize_t>(B),
+                                static_cast<py::ssize_t>(NUM_INPUT_PLANES),
+                                static_cast<py::ssize_t>(rows_),
+                                static_cast<py::ssize_t>(cols_)});
+        float* ptr = out.mutable_data();
+        const size_t stride = size_t(NUM_INPUT_PLANES) * size_;
+        for (size_t i = 0; i < B; ++i) {
+            pend[i].leaf_env.encode_canonical_into(ptr + i * stride);
+        }
+        return out;
+    }
+
+    void apply_one(const std::vector<PendingEval>& pend, const float* logits, const float* vals) {
+        const size_t act_sz = size_t(size_) * size_;
+        for (size_t i = 0; i < pend.size(); ++i) {
+            const PendingEval& pe = pend[i];
+            MCTSNode* leaf = pe.path.back();
+            FastEnv tmp = pe.leaf_env;
+            auto legal = tmp.legal_canonical_actions();
+            expand_node(leaf, legal, logits + i * act_sz, false, 0.3f, 0.0f, rng_);
+            if (pe.is_root) {
+                leaf->visit_count = 1;
+                leaf->value_sum = double(vals[i]);
+            } else {
+                backpropagate(pe.path, double(vals[i]));
+            }
+        }
+    }
+
+    void step_finished_moves() {
+        for (auto& g : games_) {
+            if (g.done) continue;
+            bool is_a_turn = (g.env.turn == g.a_color);
+            MCTSNode* cur_root = is_a_turn ? g.root_a.get() : g.root_b.get();
+            if (!cur_root || !cur_root->is_expanded || g.sims_done < num_sims_) continue;
+
+            std::vector<int> acts;
+            std::vector<float> probs;
+            int chosen = sample_from_visits(cur_root, 0.0f, rng_, acts, probs);
+            g.env.step_canonical(chosen);
+            g.root_a = reuse_subtree(g.root_a.get(), chosen);
+            if (g.is_az_b) g.root_b = reuse_subtree(g.root_b.get(), chosen);
+            g.sims_done = 0;
+
+            int st = g.env.terminal_status();
+            if (st != 2) record_finish(g, st);
+        }
+    }
+
+    int rows_ = 6;
+    int cols_ = 6;
+    int size_ = 36;
+    int num_sims_ = 64;
+    float c_puct_ = 1.5f;
+    std::vector<std::tuple<std::string, int, int>> opponents_;
+    std::mt19937_64 rng_;
+
+    std::vector<int> wins_a_;
+    std::vector<int> draws_;
+    std::vector<int> wins_b_;
+
+    std::vector<ArenaGame> games_;
+    std::vector<PendingEval> pending_a_;
+    std::vector<PendingEval> pending_b_;
+};
+
+// ---------------------------------------------------------------------------
 // Fast C++ Warmstart Teacher Generator & Classical Match Runner
 // ---------------------------------------------------------------------------
 static py::tuple generate_warmstart_cpp(
@@ -1827,6 +2098,19 @@ PYBIND11_MODULE(_mini_az_cpp, m) {
         .def("next_batches", &mini_az::FastArenaSession::next_batches)
         .def("apply_batches", &mini_az::FastArenaSession::apply_batches)
         .def("get_score", &mini_az::FastArenaSession::get_score);
+
+    py::class_<mini_az::FastMultiArenaSession>(m, "FastMultiArenaSession")
+        .def(py::init<std::string, int, int, int, float, std::vector<std::tuple<std::string, int, int>>, uint64_t>(),
+             py::arg("preset_name"),
+             py::arg("num_games_per_opp"),
+             py::arg("opening_plies"),
+             py::arg("num_sims"),
+             py::arg("c_puct"),
+             py::arg("opponents"),
+             py::arg("seed") = 42)
+        .def("next_batches", &mini_az::FastMultiArenaSession::next_batches)
+        .def("apply_batches", &mini_az::FastMultiArenaSession::apply_batches)
+        .def("get_scores", &mini_az::FastMultiArenaSession::get_scores);
 
     m.def("generate_warmstart_cpp", &mini_az::generate_warmstart_cpp);
     m.def("play_classical_match_cpp", &mini_az::play_classical_match_cpp);

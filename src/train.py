@@ -17,7 +17,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from .arena import MatchRecord, calibrate_anchors, fit_elo_ratings, play_match
+from .arena import MatchRecord, calibrate_anchors, fit_elo_ratings, play_multi_match
 from .baselines import Agent, AlphaBetaBot, AlphaZeroAgent, GreedyBot, RandomBot
 from .env import PRESETS, ChessEnv
 from .mcts import HAS_CPP_BACKEND, MCTSConfig, TrainingSample, run_self_play_games
@@ -153,17 +153,17 @@ def evaluate_checkpoint(
     if prev_agent is not None:
         opponents.append(prev_agent)
 
-    for k, opp in enumerate(opponents):
-        rec = play_match(
-            az_agent,
-            opp,
-            preset_name=preset_name,
-            num_games=eval_games,
-            opening_plies=2,
-            seed=seed + iter_idx * 101 + k * 31,
-        )
+    records = play_multi_match(
+        az_agent,
+        opponents,
+        preset_name=preset_name,
+        num_games_per_opp=eval_games,
+        opening_plies=2,
+        seed=seed + iter_idx * 101,
+    )
+    for rec in records:
         all_records.append(rec)
-        win_rates[opp.name] = round(rec.win_rate_a, 3)
+        win_rates[rec.player_b] = round(rec.win_rate_a, 3)
 
     elos = fit_elo_ratings(all_records, anchor_name=anchors[0].name, anchor_elo=0.0)
     return elos.get(tag, 0.0), win_rates, elos

@@ -169,6 +169,77 @@ def play_match(
     )
 
 
+def play_multi_match(
+    agent_a: AlphaZeroAgent,
+    opponents: Sequence[Agent],
+    preset_name: str,
+    num_games_per_opp: int = 16,
+    opening_plies: int = 2,
+    seed: int = 42,
+) -> List[MatchRecord]:
+    """Run all Arena opponents in ONE combined C++ GPU batch with MCTS tree reuse."""
+    if _mini_az_cpp is not None and agent_a.num_sims > 0 and hasattr(_mini_az_cpp, "FastMultiArenaSession"):
+        opp_specs: List[Tuple[str, int, int]] = []
+        az_b_agent: Optional[AlphaZeroAgent] = None
+        can_batch = True
+
+        for opp in opponents:
+            cs = _classical_spec(opp)
+            if cs is not None:
+                noise = opp.noise_cp if isinstance(opp, AlphaBetaBot) else 5
+                opp_specs.append((cs[0], cs[1], noise))
+            elif isinstance(opp, AlphaZeroAgent) and opp.num_sims > 0 and az_b_agent is None:
+                az_b_agent = opp
+                opp_specs.append(("az_b", 0, 0))
+            else:
+                can_batch = False
+                break
+
+        if can_batch and opp_specs:
+            session = _mini_az_cpp.FastMultiArenaSession(
+                preset_name=preset_name,
+                num_games_per_opp=num_games_per_opp,
+                opening_plies=opening_plies,
+                num_sims=agent_a.num_sims,
+                c_puct=agent_a.config.c_puct,
+                opponents=opp_specs,
+                seed=int(seed),
+            )
+            empty_l = np.zeros((0, 1), dtype=np.float32)
+            empty_v = np.zeros((0,), dtype=np.float32)
+            while True:
+                st_a, st_b = session.next_batches()
+                if st_a.shape[0] == 0 and st_b.shape[0] == 0:
+                    break
+                if st_a.shape[0] > 0:
+                    la, va = agent_a.net.predict_batch(st_a, device=agent_a.device, use_amp=agent_a.use_amp)
+                else:
+                    la, va = empty_l, empty_v
+                if st_b.shape[0] > 0 and az_b_agent is not None:
+                    lb, vb = az_b_agent.net.predict_batch(st_b, device=az_b_agent.device, use_amp=az_b_agent.use_amp)
+                else:
+                    lb, vb = empty_l, empty_v
+                session.apply_batches(la, va, lb, vb)
+
+            scores = session.get_scores()
+            return [
+                MatchRecord(agent_a.name, opp.name, int(wa), int(dr), int(wb))
+                for opp, (wa, dr, wb) in zip(opponents, scores)
+            ]
+
+    return [
+        play_match(
+            agent_a,
+            opp,
+            preset_name=preset_name,
+            num_games=num_games_per_opp,
+            opening_plies=opening_plies,
+            seed=seed + k * 31,
+        )
+        for k, opp in enumerate(opponents)
+    ]
+
+
 def fit_elo_ratings(
     records: Sequence[MatchRecord],
     anchor_name: str = "Random",
