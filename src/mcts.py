@@ -23,6 +23,13 @@ if TYPE_CHECKING:
     import torch
     from .net import AlphaZeroNet
 
+try:
+    import _mini_az_cpp  # type: ignore[import-not-found]
+    HAS_CPP_BACKEND = True
+except ImportError:
+    _mini_az_cpp = None
+    HAS_CPP_BACKEND = False
+
 
 @dataclass
 class MCTSConfig:
@@ -32,6 +39,9 @@ class MCTSConfig:
     dirichlet_eps: float = 0.25
     temp_plies: int = 8
     eval_temp: float = 0.05
+    fast_sims: int = 0          # >0 enables KataGo Playout Cap Randomization
+    full_prob: float = 1.0      # fraction of moves using full num_sims (e.g. 0.25)
+    tree_reuse: bool = True     # reuse MCTS subtree across consecutive moves
 
 
 @dataclass
@@ -517,6 +527,60 @@ def run_self_play_multiprocess(
     )
 
 
+def run_self_play_cpp(
+    preset_name: str,
+    net: AlphaZeroNet,
+    device: torch.device,
+    num_games: int,
+    num_parallel: int,
+    config: MCTSConfig,
+    use_amp: bool = False,
+    seed: Optional[int] = None,
+) -> Tuple[List[TrainingSample], SelfPlayStats]:
+    """Run batched self-play using the C++17 MCTS backend (zero Python loop / pickling overhead)."""
+    assert _mini_az_cpp is not None
+    session = _mini_az_cpp.FastSelfPlaySession(
+        preset_name=preset_name,
+        num_games=num_games,
+        num_parallel=num_parallel,
+        full_sims=config.num_sims,
+        fast_sims=config.fast_sims,
+        full_prob=config.full_prob,
+        c_puct=config.c_puct,
+        dirichlet_alpha=config.dirichlet_alpha,
+        dirichlet_eps=config.dirichlet_eps,
+        temp_plies=config.temp_plies,
+        eval_temp=config.eval_temp,
+        tree_reuse=config.tree_reuse,
+        seed=int(seed if seed is not None else 42),
+    )
+    while not session.is_done():
+        batch = session.next_batch()
+        if batch.shape[0] == 0:
+            break
+        logits, vals = net.predict_batch(batch, device=device, use_amp=use_amp)
+        session.apply_batch(logits, vals)
+
+    states_arr, actions_list, probs_list, vals_arr, st = session.harvest_results()
+    samples = [
+        TrainingSample(
+            state=states_arr[i],
+            actions=actions_list[i],
+            probs=probs_list[i],
+            value=float(vals_arr[i]),
+        )
+        for i in range(len(actions_list))
+    ]
+    stats = SelfPlayStats(
+        games=int(st["games"]),
+        white_wins=int(st["white_wins"]),
+        black_wins=int(st["black_wins"]),
+        draws=int(st["draws"]),
+        total_plies=int(st["total_plies"]),
+    )
+    return samples, stats
+
+
 def run_self_play_games(
     preset_name: str,
     net: AlphaZeroNet,
@@ -527,8 +591,21 @@ def run_self_play_games(
     use_amp: bool = False,
     seed: Optional[int] = None,
     num_workers: int = 1,
+    use_cpp: bool = True,
 ) -> Tuple[List[TrainingSample], SelfPlayStats]:
-    """Generate `num_games` self-play games (single-process or multi-worker GPU server)."""
+    """Generate `num_games` self-play games (C++ backend if available, else Python)."""
+    if use_cpp and HAS_CPP_BACKEND:
+        return run_self_play_cpp(
+            preset_name=preset_name,
+            net=net,
+            device=device,
+            num_games=num_games,
+            num_parallel=num_parallel,
+            config=config,
+            use_amp=use_amp,
+            seed=seed,
+        )
+
     if num_workers > 1 and num_games >= 2:
         return run_self_play_multiprocess(
             preset_name=preset_name,

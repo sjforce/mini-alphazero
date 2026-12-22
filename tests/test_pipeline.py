@@ -193,8 +193,9 @@ def test_end_to_end_pure_and_warmstart_smoke(tmp_path: Path) -> None:
         "--iters", "3",
         "--games-per-iter", "4",
         "--num-parallel", "4",
-        "--workers", "2",
         "--sims", "8",
+        "--fast-sims", "4",
+        "--full-prob", "0.5",
         "--eval-every", "1",
         "--eval-games", "4",
         "--eval-sims", "8",
@@ -203,3 +204,34 @@ def test_end_to_end_pure_and_warmstart_smoke(tmp_path: Path) -> None:
     lines = [l for l in (pure_dir / "metrics.jsonl").read_text().splitlines() if l.strip()]
     iters_logged = [int(__import__("json").loads(l)["iter"]) for l in lines]
     assert iters_logged == [0, 1, 2, 3], f"Expected continuous iters [0,1,2,3], got {iters_logged}"
+
+
+def test_cpp_python_parity() -> None:
+    """Verify _mini_az_cpp matches Python ChessEnv identically across all 5 presets."""
+    import _mini_az_cpp
+
+    rng = np.random.default_rng(123)
+    for preset_name in PRESETS:
+        py_env = ChessEnv.from_preset(preset_name)
+        cpp_env = _mini_az_cpp.FastEnv.from_preset(preset_name)
+
+        for _ in range(25):
+            py_legal = sorted(py_env.legal_canonical_actions())
+            cpp_legal = sorted(cpp_env.legal_canonical_actions())
+            assert py_legal == cpp_legal, f"Legal move mismatch on {preset_name} at ply {py_env.ply}"
+
+            py_enc = py_env.encode_canonical()
+            cpp_enc = cpp_env.encode_canonical()
+            assert np.allclose(py_enc, cpp_enc), f"Encoding mismatch on {preset_name} at ply {py_env.ply}"
+
+            py_term = py_env.terminal_outcome()
+            cpp_term = cpp_env.terminal_status()
+            if py_term is None:
+                assert cpp_term == 2
+            else:
+                assert cpp_term == int(py_term)
+                break
+
+            chosen = int(py_legal[int(rng.integers(0, len(py_legal)))])
+            py_env.step_canonical_action(chosen)
+            cpp_env.step_canonical(chosen)

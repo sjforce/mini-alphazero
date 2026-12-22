@@ -15,6 +15,11 @@ from .baselines import AlphaBetaBot
 from .env import ChessEnv
 from .mcts import TrainingSample
 
+try:
+    import _mini_az_cpp  # type: ignore[import-not-found]
+except ImportError:
+    _mini_az_cpp = None
+
 
 def generate_warmstart_samples(
     preset_name: str,
@@ -24,6 +29,29 @@ def generate_warmstart_samples(
     seed: int = 7,
 ) -> Tuple[List[TrainingSample], dict]:
     """Play `num_games` teacher games using AlphaBetaBot and return TrainingSamples."""
+    if _mini_az_cpp is not None:
+        states_arr, actions_list, probs_list, vals_arr, st = _mini_az_cpp.generate_warmstart_cpp(
+            preset_name, int(num_games), int(teacher_depth), int(opening_plies), int(seed)
+        )
+        samples = [
+            TrainingSample(
+                state=states_arr[i],
+                actions=actions_list[i],
+                probs=probs_list[i],
+                value=float(vals_arr[i]),
+            )
+            for i in range(len(actions_list))
+        ]
+        stats = {
+            "games": int(st["games"]),
+            "samples": int(st["samples"]),
+            "white_wins": int(st["white_wins"]),
+            "black_wins": int(st["black_wins"]),
+            "draws": int(st["draws"]),
+            "avg_plies": round(float(st["avg_plies"]), 1),
+        }
+        return samples, stats
+
     rng = np.random.default_rng(seed)
     teacher = AlphaBetaBot(depth=teacher_depth, noise_cp=10, name=f"Teacher-d{teacher_depth}")
     samples: List[TrainingSample] = []

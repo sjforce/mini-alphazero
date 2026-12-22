@@ -8,12 +8,17 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .baselines import Agent
+from .baselines import Agent, AlphaBetaBot, AlphaZeroAgent, GreedyBot, RandomBot
 from .env import ChessEnv
+
+try:
+    import _mini_az_cpp  # type: ignore[import-not-found]
+except ImportError:
+    _mini_az_cpp = None
 
 
 @dataclass
@@ -65,6 +70,16 @@ def play_single_game(
         env.step_canonical_action(action)
 
 
+def _classical_spec(agent: Agent) -> Optional[Tuple[str, int]]:
+    if isinstance(agent, RandomBot):
+        return ("random", 0)
+    if isinstance(agent, GreedyBot):
+        return ("greedy", 0)
+    if isinstance(agent, AlphaBetaBot):
+        return ("ab", agent.depth)
+    return None
+
+
 def play_match(
     agent_a: Agent,
     agent_b: Agent,
@@ -74,6 +89,50 @@ def play_match(
     seed: int = 42,
 ) -> MatchRecord:
     """Play `num_games` between agent_a and agent_b using color-swapped openings."""
+    if _mini_az_cpp is not None:
+        spec_a = _classical_spec(agent_a)
+        spec_b = _classical_spec(agent_b)
+        if spec_a is not None and spec_b is not None:
+            wa, dr, wb = _mini_az_cpp.play_classical_match_cpp(
+                preset_name, spec_a[0], spec_a[1], spec_b[0], spec_b[1], num_games, opening_plies, int(seed)
+            )
+            return MatchRecord(agent_a.name, agent_b.name, int(wa), int(dr), int(wb))
+
+        if isinstance(agent_a, AlphaZeroAgent) and agent_a.num_sims > 0 and (
+            spec_b is not None or (isinstance(agent_b, AlphaZeroAgent) and agent_b.num_sims > 0)
+        ):
+            opp_type = spec_b[0] if spec_b is not None else "az_b"
+            ab_depth = spec_b[1] if spec_b is not None else 2
+            ab_noise = agent_b.noise_cp if isinstance(agent_b, AlphaBetaBot) else 5
+            session = _mini_az_cpp.FastArenaSession(
+                preset_name=preset_name,
+                num_games=num_games,
+                opening_plies=opening_plies,
+                num_sims=agent_a.num_sims,
+                c_puct=agent_a.config.c_puct,
+                opponent_type=opp_type,
+                ab_depth=ab_depth,
+                ab_noise_cp=ab_noise,
+                seed=int(seed),
+            )
+            empty_l = np.zeros((0, 1), dtype=np.float32)
+            empty_v = np.zeros((0,), dtype=np.float32)
+            while True:
+                st_a, st_b = session.next_batches()
+                if st_a.shape[0] == 0 and st_b.shape[0] == 0:
+                    break
+                if st_a.shape[0] > 0:
+                    la, va = agent_a.net.predict_batch(st_a, device=agent_a.device, use_amp=agent_a.use_amp)
+                else:
+                    la, va = empty_l, empty_v
+                if st_b.shape[0] > 0 and isinstance(agent_b, AlphaZeroAgent):
+                    lb, vb = agent_b.net.predict_batch(st_b, device=agent_b.device, use_amp=agent_b.use_amp)
+                else:
+                    lb, vb = empty_l, empty_v
+                session.apply_batches(la, va, lb, vb)
+            wa, dr, wb = session.get_score()
+            return MatchRecord(agent_a.name, agent_b.name, int(wa), int(dr), int(wb))
+
     rng = np.random.default_rng(seed)
     wins_a = 0
     draws = 0

@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from .arena import MatchRecord, calibrate_anchors, fit_elo_ratings, play_match
 from .baselines import Agent, AlphaBetaBot, AlphaZeroAgent, GreedyBot, RandomBot
 from .env import PRESETS, ChessEnv
-from .mcts import MCTSConfig, TrainingSample, run_self_play_games
+from .mcts import HAS_CPP_BACKEND, MCTSConfig, TrainingSample, run_self_play_games
 from .net import AlphaZeroNet, select_device
 from .warmstart import generate_warmstart_samples
 
@@ -191,6 +191,9 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--num-parallel", type=int, default=32)
     p.add_argument("--workers", type=int, default=1, help="Number of parallel CPU MCTS worker processes feeding the central GPU server (e.g. 4-8 on desktop)")
     p.add_argument("--sims", type=int, default=64)
+    p.add_argument("--fast-sims", type=int, default=0, help="KataGo playout cap randomization: fast-move sim count (e.g. 24; 0 disables)")
+    p.add_argument("--full-prob", type=float, default=1.0, help="KataGo playout cap randomization: probability of full-sim recorded move (e.g. 0.25)")
+    p.add_argument("--no-tree-reuse", action="store_true", help="Disable MCTS subtree reuse across consecutive moves")
     p.add_argument("--c-puct", type=float, default=1.5)
     p.add_argument("--temp-plies", type=int, default=8)
     p.add_argument("--buffer-size", type=int, default=50_000)
@@ -281,7 +284,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         num_sims=args.sims,
         c_puct=args.c_puct,
         temp_plies=args.temp_plies,
+        fast_sims=args.fast_sims,
+        full_prob=args.full_prob,
+        tree_reuse=not args.no_tree_reuse,
     )
+    backend_str = "C++" if HAS_CPP_BACKEND else "Python"
 
     def _log_metric(row: Dict) -> None:
         with metrics_path.open("a") as f:
@@ -319,7 +326,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         start_iter = int(state["iter"]) + 1
 
         print(
-            f"Resumed Mini-AlphaZero | run={args.run_name} | preset={args.preset} | "
+            f"Resumed Mini-AlphaZero | backend={backend_str} | run={args.run_name} | preset={args.preset} | "
             f"device={device} (amp={use_amp}) | starting at iter {start_iter}/{args.iters} | "
             f"buffer={len(replay_buffer):,} | matches={len(all_records)}"
         )
@@ -339,7 +346,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         scaler = torch.amp.GradScaler("cuda") if use_amp else None
 
         print(
-            f"Mini-AlphaZero | preset={args.preset} ({probe_env.rows}x{probe_env.cols}) | "
+            f"Mini-AlphaZero | backend={backend_str} | preset={args.preset} ({probe_env.rows}x{probe_env.cols}) | "
             f"device={device} (amp={use_amp}) | params={net.num_parameters():,} | "
             f"mode={'WARMSTART' if args.warmstart else 'PURE'}"
         )
