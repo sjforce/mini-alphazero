@@ -22,7 +22,7 @@ from .baselines import Agent, AlphaBetaBot, AlphaZeroAgent, GreedyBot, RandomBot
 from .env import PRESETS, ChessEnv
 from .mcts import HAS_CPP_BACKEND, MCTSConfig, TrainingSample, run_self_play_games
 from .net import AlphaZeroNet, select_device
-from .warmstart import generate_warmstart_samples
+from .warmstart import generate_warmstart_samples, generate_warmstart_uci
 
 
 def _make_batch(
@@ -203,9 +203,11 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     p.add_argument("--weight-decay", type=float, default=1e-4)
 
     # Optional AlphaGo-style warm-start
-    p.add_argument("--warmstart", action="store_true", help="Pre-train on Alpha-Beta teacher games before RL")
+    p.add_argument("--warmstart", action="store_true", help="Pre-train on teacher games (built-in AB or external UCI engine) before RL")
+    p.add_argument("--warmstart-uci", type=str, default=None, help="Path to Stockfish (8x8) or Fairy-Stockfish (6x6/8x8/10x10) UCI binary")
     p.add_argument("--warmstart-games", type=int, default=300)
     p.add_argument("--warmstart-depth", type=int, default=2)
+    p.add_argument("--warmstart-movetime-ms", type=int, default=0, help="If >0, use UCI 'go movetime <ms>' instead of --warmstart-depth")
     p.add_argument("--warmstart-epochs", type=int, default=6)
 
     # Arena Elo evaluation
@@ -331,10 +333,19 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             f"buffer={len(replay_buffer):,} | matches={len(all_records)}"
         )
     else:
-        # Initialize or load M×N-agnostic network
+        # Initialize or load M×N-agnostic network (auto-expands if target blocks/channels > source)
         if args.resume_weights:
-            net, _ = AlphaZeroNet.load_checkpoint(args.resume_weights, device=device)
-            print(f"Loaded weights from {args.resume_weights}")
+            net, _ = AlphaZeroNet.load_expanded_checkpoint(
+                args.resume_weights,
+                target_channels=args.channels,
+                target_blocks=args.blocks,
+                target_policy_dim=args.policy_dim,
+                device=device,
+            )
+            print(
+                f"Loaded/expanded weights from {args.resume_weights} -> "
+                f"{args.blocks}x{args.channels} ({net.num_parameters():,} params)"
+            )
         else:
             net = AlphaZeroNet(
                 channels=args.channels,
@@ -371,16 +382,30 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         ws_p_loss, ws_v_loss = 0.0, 0.0
         if args.warmstart:
             t_ws = time.time()
-            print(
-                f"Generating {args.warmstart_games} warm-start teacher games "
-                f"(AB-d{args.warmstart_depth})..."
-            )
-            ws_samples, ws_stats = generate_warmstart_samples(
-                preset_name=args.preset,
-                num_games=args.warmstart_games,
-                teacher_depth=args.warmstart_depth,
-                seed=args.seed + 7,
-            )
+            if args.warmstart_uci:
+                print(
+                    f"Generating {args.warmstart_games} UCI warm-start games "
+                    f"via {args.warmstart_uci}..."
+                )
+                ws_samples, ws_stats = generate_warmstart_uci(
+                    preset_name=args.preset,
+                    engine_path=args.warmstart_uci,
+                    num_games=args.warmstart_games,
+                    depth=args.warmstart_depth,
+                    movetime_ms=args.warmstart_movetime_ms,
+                    seed=args.seed + 7,
+                )
+            else:
+                print(
+                    f"Generating {args.warmstart_games} warm-start teacher games "
+                    f"(AB-d{args.warmstart_depth})..."
+                )
+                ws_samples, ws_stats = generate_warmstart_samples(
+                    preset_name=args.preset,
+                    num_games=args.warmstart_games,
+                    teacher_depth=args.warmstart_depth,
+                    seed=args.seed + 7,
+                )
             replay_buffer.extend(ws_samples)
             ws_p_loss, ws_v_loss = train_network(
                 net,

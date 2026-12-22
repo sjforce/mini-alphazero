@@ -235,3 +235,29 @@ def test_cpp_python_parity() -> None:
             chosen = int(py_legal[int(rng.integers(0, len(py_legal)))])
             py_env.step_canonical_action(chosen)
             cpp_env.step_canonical(chosen)
+
+
+def test_function_preserving_expansion(tmp_path: Path) -> None:
+    """Expanding a 4x64 checkpoint to 6x96 or 8x128 must preserve exact outputs at step 0."""
+    torch.manual_seed(0)
+    small = AlphaZeroNet(channels=64, num_blocks=4, policy_dim=32)
+    # Run one dummy train pass so BatchNorm running stats are non-trivial
+    small.train()
+    dummy_6x6 = torch.randn(8, 19, 6, 6)
+    small(dummy_6x6)
+    small.eval()
+
+    ckpt = tmp_path / "small_4x64.pt"
+    small.save_checkpoint(ckpt)
+
+    for (blocks, ch) in ((6, 96), (8, 128)):
+        big, _ = AlphaZeroNet.load_expanded_checkpoint(ckpt, target_channels=ch, target_blocks=blocks)
+        big.eval()
+        for preset_name in ("mini-6x6", "classic-8x8", "grand-10x10"):
+            env = ChessEnv.from_preset(preset_name)
+            x = torch.from_numpy(env.encode_canonical()[None, ...])
+            with torch.no_grad():
+                l1, v1 = small(x)
+                l2, v2 = big(x)
+            assert torch.allclose(l1, l2, atol=1e-4), f"Policy mismatch on {preset_name} for {blocks}x{ch}"
+            assert torch.allclose(v1, v2, atol=1e-4), f"Value mismatch on {preset_name} for {blocks}x{ch}"

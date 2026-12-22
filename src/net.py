@@ -168,3 +168,104 @@ class AlphaZeroNet(nn.Module):
         net.load_state_dict(payload["state_dict"])
         net.to(device)
         return net, payload.get("extra", {})
+
+    @classmethod
+    def load_expanded_checkpoint(
+        cls,
+        path: str | Path,
+        target_channels: int,
+        target_blocks: int,
+        target_policy_dim: int = 32,
+        device: torch.device | str = "cpu",
+    ) -> Tuple["AlphaZeroNet", Dict[str, Any]]:
+        """Load a smaller checkpoint into a larger (wider/deeper) AlphaZeroNet while
+        preserving its exact initial output function (Net2Net + Zero-Init Residual blocks).
+
+        Allows e.g. expanding a trained 4x64 (6x6) net into 6x96 (8x8) or 8x128 (10x10)
+        without losing Iter-0 playing strength.
+        """
+        payload = torch.load(path, map_location="cpu", weights_only=False)
+        src_cfg = payload["config"]
+        c_old = int(src_cfg["channels"])
+        b_old = int(src_cfg["num_blocks"])
+        d_old = int(src_cfg["policy_dim"])
+        in_ch = int(src_cfg["in_channels"])
+
+        if target_channels < c_old or target_blocks < b_old or target_policy_dim < d_old:
+            raise ValueError(
+                f"Target ({target_blocks}x{target_channels}, d={target_policy_dim}) must be >= "
+                f"source ({b_old}x{c_old}, d={d_old})."
+            )
+
+        if target_channels == c_old and target_blocks == b_old and target_policy_dim == d_old:
+            return cls.load_checkpoint(path, device=device)
+
+        src = cls(**src_cfg)
+        src.load_state_dict(payload["state_dict"])
+        dst = cls(
+            in_channels=in_ch,
+            channels=target_channels,
+            num_blocks=target_blocks,
+            policy_dim=target_policy_dim,
+        )
+
+        with torch.no_grad():
+            def _copy_bn(dst_bn: nn.BatchNorm2d, src_bn: nn.BatchNorm2d, n: int) -> None:
+                dst_bn.weight[:n].copy_(src_bn.weight)
+                dst_bn.bias[:n].copy_(src_bn.bias)
+                dst_bn.running_mean[:n].copy_(src_bn.running_mean)
+                dst_bn.running_var[:n].copy_(src_bn.running_var)
+                if dst_bn.num_batches_tracked is not None and src_bn.num_batches_tracked is not None:
+                    dst_bn.num_batches_tracked.copy_(src_bn.num_batches_tracked)
+                if dst_bn.num_features > n:
+                    dst_bn.weight[n:].zero_()
+                    dst_bn.bias[n:].zero_()
+                    dst_bn.running_mean[n:].zero_()
+                    dst_bn.running_var[n:].fill_(1.0)
+
+            def _copy_conv_expand(dst_conv: nn.Conv2d, src_conv: nn.Conv2d, out_old: int, in_old: int) -> None:
+                dst_conv.weight.mul_(0.01)
+                dst_conv.weight[:out_old, :in_old].copy_(src_conv.weight)
+                if dst_conv.weight.shape[1] > in_old:
+                    dst_conv.weight[:out_old, in_old:].zero_()
+                if dst_conv.bias is not None and src_conv.bias is not None:
+                    dst_conv.bias.zero_()
+                    dst_conv.bias[:out_old].copy_(src_conv.bias)
+
+            # 1. Stem
+            dst.stem[0].weight.mul_(0.01)
+            dst.stem[0].weight[:c_old].copy_(src.stem[0].weight)
+            _copy_bn(dst.stem[1], src.stem[1], c_old)
+
+            # 2. Existing residual blocks (preserve old channels, zero-gate new channels)
+            for i in range(b_old):
+                _copy_conv_expand(dst.blocks[i].conv1, src.blocks[i].conv1, c_old, c_old)
+                _copy_bn(dst.blocks[i].bn1, src.blocks[i].bn1, c_old)
+                _copy_conv_expand(dst.blocks[i].conv2, src.blocks[i].conv2, c_old, c_old)
+                _copy_bn(dst.blocks[i].bn2, src.blocks[i].bn2, c_old)
+
+            # 3. New residual blocks: zero-init bn2 so each new block starts as exact identity
+            for i in range(b_old, target_blocks):
+                dst.blocks[i].bn2.weight.zero_()
+                dst.blocks[i].bn2.bias.zero_()
+
+            # 4. Value head
+            dst.val_conv[0].weight.zero_()
+            dst.val_conv[0].weight[:, :c_old].copy_(src.val_conv[0].weight)
+            dst.val_conv[1].load_state_dict(src.val_conv[1].state_dict())
+            dst.val_fc1.load_state_dict(src.val_fc1.state_dict())
+            dst.val_fc2.load_state_dict(src.val_fc2.state_dict())
+
+            # 5. Policy head
+            _copy_conv_expand(dst.pol_conv[0], src.pol_conv[0], c_old, c_old)
+            _copy_bn(dst.pol_conv[1], src.pol_conv[1], c_old)
+
+            scale = (target_policy_dim / d_old) ** 0.25
+            for dst_head, src_head in ((dst.pol_from, src.pol_from), (dst.pol_to, src.pol_to)):
+                dst_head.weight.zero_()
+                dst_head.weight[:d_old, :c_old].copy_(src_head.weight * scale)
+                dst_head.bias.zero_()
+                dst_head.bias[:d_old].copy_(src_head.bias * scale)
+
+        dst.to(device)
+        return dst, payload.get("extra", {})
